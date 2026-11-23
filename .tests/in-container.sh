@@ -43,6 +43,10 @@ check_home() {
     check "git.ignore linked"      links_to "$h/.git.ignore" "$r/.mine/git/.git.ignore"
     check "tmux.conf linked"       links_to "$h/.tmux.conf" "$r/.mine/tmux/.tmux.conf"
     check "emacs linked"           links_to "$h/.emacs" "$r/.mine/emacs/emacs-mj.el"
+    check "checkout_repo_tree list linked" \
+        links_to "$h/.config/checkout_repo_tree/personal.ini" "$r/.mine/checkout_repo_tree/personal.ini"
+    check "checkout_repo_tree command linked" \
+        links_to "$h/.local/bin/checkout_repo_tree" "$r/.mine/bin/checkout_repo_tree"
     if [ "$h" = "$r" ]; then
         check "oh-my-zsh installed" test -f "$h/.oh-my-zsh/oh-my-zsh.sh" -a ! -L "$h/.oh-my-zsh"
         check "no self-link inside oh-my-zsh" test ! -e "$h/.oh-my-zsh/.oh-my-zsh" -a ! -L "$h/.oh-my-zsh/.oh-my-zsh"
@@ -107,6 +111,69 @@ check_zsh() {
     check "zsh starts with empty .zshrc.d" no_stderr in_zsh "$e" exit
 }
 
+# crt_in <home> <dir> <args...>: run checkout_repo_tree from dir (created).
+crt_in() {
+    local h=$1 dir=$2; shift 2
+    mkdir -p "$dir"
+    (cd "$dir" && HOME="$h" USER=tester "$h/.local/bin/checkout_repo_tree" "$@" 2>>/tmp/crt.log)
+}
+fails_cmd() { ! "$@"; }
+head_of() { git -C "$1" rev-parse "$2" 2>/dev/null; }
+
+# check_checkout_repo_tree <home>: drive the command against a temporary remote.
+check_checkout_repo_tree() {
+    local h=$1 remote=/tmp/remote/sample.git seed=/tmp/seed
+    local lists="$h/.config/checkout_repo_tree" store="$h/work/mine/repos/sample"
+    local p1 p2 p3 p4 old
+    git init -q --bare "$remote"
+    git init -q "$seed"
+    git -C "$seed" commit -q --allow-empty -m one && git -C "$seed" push -q "$remote" main
+    git clone -q "$remote" "$h/work/mine/repos/regular-clone"
+    printf '[workspace]\nrepos_dir = ~/work/mine/repos\n\n[sample]\nurl = %s\n\n[regular]\nurl = /elsewhere.git\ndirectory = regular-clone\n' \
+        "$remote" > "$lists/test.ini"
+
+    check "sync clones missing store"   crt_in "$h" "$h" --sync
+    check "store is a bare clone"       test "$(git -C "$store" rev-parse --is-bare-repository)" = true
+    check "store origin/HEAD is main"   test "$(git -C "$store" symbolic-ref refs/remotes/origin/HEAD)" = refs/remotes/origin/main
+
+    p1=$(echo 1 | crt_in "$h" "$h/tasks/t_abc") || true
+    check "picker by number"            test "$p1" = "$h/tasks/t_abc/sample"
+    check "task branch \$USER/t_abc"     test "$(git -C "$p1" symbolic-ref --short HEAD 2>/dev/null)" = tester/t_abc
+    p2=$(crt_in "$h" "$h/other/t_abc" sample) || true
+    check "same task branch returns first worktree" test "$p2" = "$p1"
+    check "no second checkout"          test ! -e "$h/other/t_abc/sample"
+    p3=$(echo sample | crt_in "$h" "$h/tasks/t_def") || true
+    check "picker by name"              test "$p3" = "$h/tasks/t_def/sample"
+    p4=$(crt_in "$h" "$h/tasks/t_reg" regular) || true
+    check "regular clone reused"        test "$p4" = "$h/tasks/t_reg/regular"
+    check "regular clone origin kept"   test "$(git -C "$h/work/mine/repos/regular-clone" remote get-url origin)" = "$remote"
+
+    old=$(head_of "$store" refs/heads/tester/t_abc)
+    git -C "$seed" commit -q --allow-empty -m two && git -C "$seed" push -q "$remote" main
+    check "repeat sync"                 crt_in "$h" "$h" --sync
+    check "sync updates remote refs"    test "$(head_of "$store" refs/remotes/origin/main)" = "$(head_of "$seed" HEAD)"
+    check "sync keeps task branch"      test "$(head_of "$store" refs/heads/tester/t_abc)" = "$old"
+    check "sync one list"               crt_in "$h" "$h" --sync test
+    check "empty list is a no-op"       crt_in "$h" "$h" --sync personal
+
+    mkdir -p "$h/tasks/t_occ" && echo mine > "$h/tasks/t_occ/sample"
+    check "occupied destination refused" fails_cmd crt_in "$h" "$h/tasks/t_occ" sample
+    check "occupied destination kept"   grep -qx mine "$h/tasks/t_occ/sample"
+    check "invalid task branch refused" fails_cmd crt_in "$h" "$h/tasks/bad..name" sample
+
+    crt_in "$h" "$h/a/t_par" sample >/tmp/par1 &
+    crt_in "$h" "$h/b/t_par" sample >/tmp/par2 &
+    wait
+    check "concurrent requests share one worktree" \
+        test -s /tmp/par1 -a "$(cat /tmp/par1)" = "$(cat /tmp/par2)"
+
+    printf '[workspace]\nrepos_dir = ~/work/mine/repos\n\n[broken]\nurl = /nonexistent.git\n' > "$lists/broken.ini"
+    git -C "$seed" commit -q --allow-empty -m three && git -C "$seed" push -q "$remote" main
+    check "sync reports a failing repo" fails_cmd crt_in "$h" "$h" --sync
+    check "sync still updates the rest" test "$(head_of "$store" refs/remotes/origin/main)" = "$(head_of "$seed" HEAD)"
+    rm "$lists/broken.ini" "$lists/test.ini"
+}
+
 # --- personal repo from the snapshot ---------------------------------------
 personal=/tmp/repos/personal
 mkdir -p "$personal" && cp -a --no-preserve=ownership /snapshot/. "$personal"
@@ -118,6 +185,7 @@ check "apply" cz "$h" "$personal" apply
 check_home "$h" "$h"
 check_idempotent "$h" "$personal"
 check_zsh "$h"
+check_checkout_repo_tree "$h"
 
 echo "== standalone, existing file at a link path"
 h=/tmp/home-seeded; mkdir -p "$h"; echo "keep me" > "$h/.tmux.conf"
@@ -144,4 +212,6 @@ check_update "$h" "$h/.personal" "$clone"
 check_home "$h" "$h/.personal"
 
 echo
-if [ "$fails" -eq 0 ]; then echo "GREEN"; else echo "RED: $fails failed"; exit 1; fi
+if [ "$fails" -eq 0 ]; then echo "GREEN"; exit 0; fi
+[ -s /tmp/crt.log ] && { echo "--- checkout_repo_tree stderr"; cat /tmp/crt.log; }
+echo "RED: $fails failed"; exit 1

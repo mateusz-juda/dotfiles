@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Check out a listed repository as a worktree on a per-task branch.
+
+  checkout_repo_tree [NAME]         create ./NAME on branch $USER/<current dir name>
+  checkout_repo_tree --sync [LIST]  clone missing stores and fetch existing ones
+
+Lists are ${XDG_CONFIG_HOME:-$HOME/.config}/checkout_repo_tree/*.ini. Each has a
+[workspace] section with repos_dir, plus one section per repository with a
+required url and an optional directory relative to repos_dir (default: the
+section name). Section names are unique across lists.
+
+The worktree path goes to stdout; prompts and status messages go to stderr.
+"""
+
+import argparse
+import configparser
+import fcntl
+import getpass
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+PROG = "checkout_repo_tree"
+REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
+ORIGIN_HEAD = "refs/remotes/origin/HEAD"
+
+
+class Error(Exception):
+    pass
+
+
+class Repo:
+    def __init__(self, name, url, store, source):
+        self.name, self.url, self.store, self.source = name, url, store, source
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def git(*args, capture=False):
+    """Run git; its stdout goes to our stderr unless captured."""
+    out = subprocess.PIPE if capture else sys.stderr.fileno()
+    sys.stdout.flush()
+    r = subprocess.run(["git", *map(str, args)], stdout=out, universal_newlines=True)
+    if r.returncode != 0:
+        raise Error("git %s failed (exit %d)" % (" ".join(map(str, args)), r.returncode))
+    return r.stdout.strip() if capture else None
+
+
+def git_ok(*args):
+    r = subprocess.run(["git", *map(str, args)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+# --- lists ----------------------------------------------------------------
+
+def lists_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / PROG
+
+
+def load_repos(only=None):
+    d = lists_dir()
+    if only is not None:
+        files = [d / (only + ".ini")]
+        if not files[0].is_file():
+            raise Error("no list %s" % files[0])
+    else:
+        files = sorted(d.glob("*.ini"))
+    repos = {}
+    for f in files:
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(str(f))
+        except configparser.Error as e:
+            raise Error("%s: %s" % (f, e))
+        repos_dir = cp.get("workspace", "repos_dir", fallback="").strip()
+        if not repos_dir:
+            raise Error("%s: [workspace] needs repos_dir" % f)
+        repos_dir = Path(os.path.expanduser(repos_dir))
+        for name in cp.sections():
+            if name == "workspace":
+                continue
+            if name in ("", ".", "..") or "/" in name:
+                raise Error("%s: invalid section name [%s]" % (f, name))
+            if name in repos:
+                raise Error("[%s] is in both %s and %s" % (name, repos[name].source, f))
+            url = cp.get(name, "url", fallback="").strip()
+            if not url:
+                raise Error("%s: [%s] needs url" % (f, name))
+            directory = cp.get(name, "directory", fallback=name).strip()
+            if Path(directory).is_absolute():
+                raise Error("%s: [%s] directory must be relative to repos_dir" % (f, name))
+            repos[name] = Repo(name, url, repos_dir / directory, f)
+    return repos
+
+
+# --- stores ---------------------------------------------------------------
+
+@contextmanager
+def store_lock(store):
+    """Serialize clone, fetch and worktree operations on one store."""
+    store.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(store.parent / (".%s.lock" % store.name)), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def is_git_store(path):
+    """A regular clone (path/.git) or a bare repository at path itself."""
+    return (path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir())
+
+
+def check_existing_store(repo):
+    if not is_git_store(repo.store):
+        raise Error("%s exists and is not a git repository" % repo.store)
+    url = git("-C", repo.store, "config", "--get", "remote.origin.url", capture=True) \
+        if git_ok("-C", repo.store, "config", "--get", "remote.origin.url") else ""
+    if not url:
+        raise Error("%s has no origin remote" % repo.store)
+    if url != repo.url:
+        log("%s: keeping configured origin %s (list says %s)" % (repo.name, url, repo.url))
+
+
+def clone(repo):
+    """Bare clone into a temporary sibling, then move it into place."""
+    parent = repo.store.parent
+    tmp = Path(tempfile.mkdtemp(prefix=".%s." % repo.store.name, suffix=".clone", dir=str(parent)))
+    try:
+        log("%s: cloning %s into %s" % (repo.name, repo.url, repo.store))
+        git("clone", "--bare", "--", repo.url, tmp)
+        git("-C", tmp, "config", "remote.origin.fetch", REFSPEC)
+        default = git("-C", tmp, "symbolic-ref", "HEAD", capture=True)  # refs/heads/<default>
+        git("-C", tmp, "fetch", "--prune", "origin")
+        git("-C", tmp, "symbolic-ref", ORIGIN_HEAD,
+            "refs/remotes/origin/" + default[len("refs/heads/"):])
+        if repo.store.exists() or repo.store.is_symlink():
+            raise Error("%s appeared while cloning" % repo.store)
+        os.rename(str(tmp), str(repo.store))
+    except BaseException:
+        shutil.rmtree(str(tmp), ignore_errors=True)
+        raise
+
+
+def fetch(repo):
+    """Update refs/remotes/origin/* and origin/HEAD; local branches stay untouched."""
+    log("%s: fetching %s" % (repo.name, repo.store))
+    git("-C", repo.store, "fetch", "--prune", "origin", REFSPEC)
+    git("-C", repo.store, "remote", "set-head", "origin", "--auto")
+
+
+def ensure_store(repo):
+    """Clone a missing store; reuse an existing one as is. Call under store_lock."""
+    if repo.store.exists() or repo.store.is_symlink():
+        check_existing_store(repo)
+    else:
+        clone(repo)
+
+
+# --- commands -------------------------------------------------------------
+
+def sync(only):
+    failed = []
+    for repo in load_repos(only).values():
+        try:
+            with store_lock(repo.store):
+                if repo.store.exists() or repo.store.is_symlink():
+                    check_existing_store(repo)
+                    fetch(repo)
+                else:
+                    clone(repo)
+        except Error as e:
+            log("%s: %s" % (repo.name, e))
+            failed.append(repo.name)
+    if failed:
+        raise Error("sync failed for: %s" % ", ".join(failed))
+
+
+def pick(repos):
+    if not repos:
+        raise Error("no repositories listed in %s" % lists_dir())
+    names = list(repos)
+    for i, name in enumerate(names, 1):
+        log("%3d) %s" % (i, name))
+    sys.stderr.write("repository (number or name): ")
+    sys.stderr.flush()
+    answer = sys.stdin.readline().strip()
+    if answer.isdigit() and 1 <= int(answer) <= len(names):
+        return names[int(answer) - 1]
+    if answer in repos:
+        return answer
+    raise Error("no repository %r" % answer)
+
+
+def worktree_for(store, branch):
+    """Path of the worktree that has branch checked out, or None."""
+    path = None
+    for line in git("-C", store, "worktree", "list", "--porcelain", capture=True).splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == "branch refs/heads/" + branch:
+            return Path(path)
+    return None
+
+
+def checkout(repo):
+    cwd = Path.cwd()
+    user = os.environ.get("USER") or getpass.getuser()
+    branch = "%s/%s" % (user, cwd.name)
+    if not git_ok("check-ref-format", "--branch", branch):
+        raise Error("invalid task branch name %r" % branch)
+    dest = cwd / repo.name
+    with store_lock(repo.store):
+        ensure_store(repo)
+        git("-C", repo.store, "worktree", "prune")
+        existing = worktree_for(repo.store, branch)
+        if existing is not None:
+            log("%s: %s already checked out" % (repo.name, branch))
+            return existing.resolve()
+        if dest.exists() or dest.is_symlink():
+            raise Error("%s already exists" % dest)
+        if git_ok("-C", repo.store, "show-ref", "--verify", "--quiet", "refs/heads/" + branch):
+            log("%s: reusing branch %s" % (repo.name, branch))
+            git("-C", repo.store, "worktree", "add", "--", dest, branch)
+        else:
+            if not git_ok("-C", repo.store, "rev-parse", "--verify", "--quiet", ORIGIN_HEAD + "^{commit}"):
+                raise Error("%s: origin/HEAD unknown in %s; run %s --sync" % (repo.name, repo.store, PROG))
+            log("%s: new branch %s from origin/HEAD" % (repo.name, branch))
+            git("-C", repo.store, "worktree", "add", "--no-track", "-b", branch, "--", dest, ORIGIN_HEAD)
+    return dest.resolve()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.split("\n\n")[0])
+    ap.add_argument("name", nargs="?", help="repository section name (menu if omitted)")
+    ap.add_argument("--sync", nargs="?", const="", metavar="LIST",
+                    help="clone missing stores and fetch existing ones, for all lists or LIST only")
+    args = ap.parse_args(argv)
+    try:
+        if args.sync is not None:
+            if args.name:
+                ap.error("--sync takes a list name, not a repository")
+            sync(args.sync or None)
+            return 0
+        repos = load_repos()
+        name = args.name or pick(repos)
+        if name not in repos:
+            raise Error("no repository [%s] in %s" % (name, lists_dir()))
+        print(checkout(repos[name]))
+        return 0
+    except Error as e:
+        log("%s: error: %s" % (PROG, e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

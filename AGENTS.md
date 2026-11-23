@@ -17,6 +17,8 @@ Each tool owns `dot_mine/<tool>/`, deployed to `<root>/.mine/<tool>/`. A `run_on
 
 To add a tool: `dot_mine/<tool>/dot_<file>` plus `dot_mine/<tool>/run_once_links.sh`, copied from `dot_mine/tmux/`. Files that must be executable get the `executable_` prefix.
 
+`checkout_repo_tree` (`dot_mine/bin/`, run `--help`) reads every `*.ini` list in `~/.config/checkout_repo_tree/`. `dot_mine/checkout_repo_tree/personal.ini` holds personal repositories only; a consuming repo ships its own list with its own URLs.
+
 ## Scripts
 
 - chezmoi runs each script from its target directory, so `$PWD` is the deployed tool directory in either mode. Locate repo files through `$PWD`.
@@ -31,7 +33,7 @@ Every source file whose name lacks a leading `.` is deployed, so a root file lan
 
 ## Verify
 
-`.tests/apply.sh` snapshots the working tree into a container and applies it standalone, with an existing file at a link path, and as a submodule of a fake consumer repo, once on chezmoi 2.57.0 and once on the image's latest. It then checks links, executables and ignored files; that a second apply under a different umask, a forced rerun of `run_once` scripts and two `chezmoi update` runs (after zsh has filled the oh-my-zsh cache) change nothing; and that zsh starts without errors, with plugins loaded, even with an empty `.zshrc.d`. Done means the last line is `ALL GREEN`.
+`.tests/apply.sh` snapshots the working tree into a container and applies it standalone, with an existing file at a link path, and as a submodule of a fake consumer repo, once on chezmoi 2.57.0 and once on the image's latest. It then checks links, executables and ignored files; that a second apply under a different umask, a forced rerun of `run_once` scripts and two `chezmoi update` runs (after zsh has filled the oh-my-zsh cache) change nothing; that zsh starts without errors, with plugins loaded, even with an empty `.zshrc.d`; and drives `checkout_repo_tree` against a temporary remote. Done means the last line is `ALL GREEN`.
 
 Keep `.chezmoiignore` and other chezmoi files compatible with 2.57, the oldest version in use; the test covers it.
 
