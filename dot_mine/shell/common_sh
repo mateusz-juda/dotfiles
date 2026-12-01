@@ -89,6 +89,8 @@ function git_repo_ls {
 }
 
 
+# Linux-only helpers.
+if [[ "$OSTYPE" == linux* ]]; then
 function update_ssh_agent {
     echo "Updating ssh-agent socket environment.."
     echo "Current value:  $SSH_AUTH_SOCK"
@@ -112,6 +114,7 @@ function update_ssh_agent {
     echo "New value:  $SSH_AUTH_SOCK"
     echo "All done!"
 }
+fi
 
 function remove_ssh_known_host {
     line_number="$1"
@@ -127,6 +130,8 @@ function remove_ssh_known_host {
 alias n="ninja"
 alias n1="ninja -j1"
 
+# Linux-only helpers.
+if [[ "$OSTYPE" == linux* ]]; then
 alias caps_lock_up_down='xdotool key Caps_Lock'
 
 function find_my_ip() {
@@ -150,3 +155,4 @@ function run_jupyer {
 function is_inside_docker () {
     [ -e /proc/self/cgroup ] && ( awk -F/ '$2 == "docker"' /proc/self/cgroup | read)
 }
+fi
